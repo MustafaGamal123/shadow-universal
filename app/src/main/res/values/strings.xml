@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Shadow Engine</string>
+    <string name="flash_toggle">Toggle Flash</string>
+    <string name="capture_photo">Capture Photo</string>
+    <string name="reset_engine">Reset Engine</string>
+</resources>

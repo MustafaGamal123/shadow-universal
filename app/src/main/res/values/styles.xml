@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base Shadow Theme -->
+    <style name="Theme.Shadow" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@color/shadow_bg</item>
+        <item name="android:navigationBarColor">@color/shadow_bg</item>
+        <item name="android:windowBackground">@color/shadow_bg</item>
+    </style>
+
+    <!-- Splash Screen Theme -->
+    <style name="Theme.Shadow.Splash" parent="Theme.Shadow">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+    </style>
+</resources>

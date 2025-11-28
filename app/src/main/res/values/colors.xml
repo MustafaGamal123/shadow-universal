@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Existing colors -->
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFF</color>
+
+    <!-- Shadow Theme Colors -->
+    <color name="shadow_bg">#000000</color>
+    <color name="shadow_accent">#16213E</color>
+    <color name="shadow_text">#E1E1E1</color>
+    
+    <!-- Additional Colors from Theme -->
+    <color name="shadow_blue">#16213E</color>
+    <color name="shadow_purple">#0F3460</color>
+    <color name="universe_day">#87CEEB</color>
+    <color name="universe_night">#0A0A1E</color>
+    <color name="creature_happy">#4ECDC4</color>
+</resources>
