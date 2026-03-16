@@ -6,7 +6,6 @@
     android:layout_height="match_parent"
     android:background="@color/shadow_bg">
 
-    <!-- Splash Logo -->
     <ImageView
         android:id="@+id/splash_logo"
         android:layout_width="120dp"
@@ -18,7 +17,6 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"/>
 
-    <!-- App Name -->
     <TextView
         android:id="@+id/splash_app_name"
         android:layout_width="wrap_content"
@@ -32,7 +30,6 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"/>
 
-    <!-- Status / Loading -->
     <TextView
         android:id="@+id/splash_tagline"
         android:layout_width="wrap_content"
@@ -44,99 +41,5 @@
         app:layout_constraintTop_toBottomOf="@id/splash_app_name"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"/>
-
-    <!-- ScrollView for Menu Buttons -->
-    <ScrollView
-        android:layout_width="0dp"
-        android:layout_height="0dp"
-        android:layout_marginTop="24dp"
-        android:layout_marginBottom="16dp"
-        app:layout_constraintTop_toBottomOf="@id/splash_tagline"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        android:paddingHorizontal="32dp">
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:gravity="center_horizontal"
-            android:paddingBottom="24dp">
-
-            <Button
-                android:id="@+id/btnTakePhoto"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Take Photo / Snapshot"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnShadowEngine"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Shadow Engine"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnShadowUniverse"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Shadow Universe Mode"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnShadowAI"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Shadow AI Creature"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnShadowTools"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Shadow Tools Ring"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnHybridMode"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Hybrid Mode"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnSettings"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Settings / Calibration"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-            <Button
-                android:id="@+id/btnMVP"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="MVP / Quick Demo"
-                android:backgroundTint="@color/shadow_accent"
-                android:textColor="@color/white"
-                android:layout_marginBottom="12dp"/>
-
-        </LinearLayout>
-    </ScrollView>
 
 </androidx.constraintlayout.widget.ConstraintLayout>
