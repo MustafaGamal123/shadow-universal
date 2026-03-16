@@ -71,7 +71,14 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.8.2")
-
+    implementation("androidx.core:core-ktx:1.10.1")
+    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("com.google.android.material:material:1.9.0")
+    implementation("androidx.camera:camera-core:1.3.2")
+    implementation("androidx.camera:camera-camera2:1.3.2")
+    implementation("androidx.camera:camera-lifecycle:1.3.2")
+    implementation("androidx.camera:camera-view:1.3.2")
+    implementation("com.google.mediapipe:tasks-vision:latest.release")
     // ---- CameraX ----
     val camerax_version = "1.3.1"
     implementation("androidx.camera:camera-core:$camerax_version")
@@ -81,10 +88,17 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.7.3")    // ---- OpenCV ----
     // Using Maven dependency for easier management instead of local AAR
     implementation("org.opencv:opencv:4.10.0")
-    implementation("androidx.camera:camera-core:1.2.3")
-    implementation("androidx.camera:camera-camera2:1.2.3")
-    implementation("androidx.camera:camera-lifecycle:1.2.3")
-    implementation("androidx.camera:camera-view:1.2.3")
+    
+    // Remove duplicate older versions of CameraX if present or keep if intentional? 
+    // The user file had duplicates. I will remove the older duplicates to be clean.
+    // implementation("androidx.camera:camera-core:1.2.3")
+    // implementation("androidx.camera:camera-camera2:1.2.3")
+    // implementation("androidx.camera:camera-lifecycle:1.2.3")
+    // implementation("androidx.camera:camera-view:1.2.3")
+    
+    // ---- MediaPipe ----
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
+
     // ---- ML Kit: Selfie segmentation ----
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
