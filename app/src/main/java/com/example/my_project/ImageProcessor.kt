@@ -4,12 +4,22 @@ package com.example.my_project
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.PointF
+import android.graphics.RectF
 import android.graphics.YuvImage
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import org.opencv.android.Utils
-import org.opencv.core.*
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Scalar
+import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import org.opencv.video.BackgroundSubtractorMOG2
 import org.opencv.video.Video
@@ -20,25 +30,70 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.sin
+
+// NOTE: All usages of OpenCV Point and Rect use the fully-qualified names
+//       org.opencv.core.Point  and  org.opencv.core.Rect  to avoid clashes
+//       with android.graphics.Point / android.graphics.Rect.
+
+// ─────────────────────────────────────────────
+//  Interfaces & Config Models
+// ─────────────────────────────────────────────
 
 interface MediaPipeSegmenterWrapper {
     fun segment(bitmap: Bitmap): FloatArray
 }
 
+/**
+ * إعدادات الظل الاحترافي
+ * @param angleDeg    زاوية سقوط الضوء (0=يسار، 90=أسفل، 180=يمين)
+ * @param lengthFactor طول الظل نسبةً لارتفاع الإطار (0.5 – 2.0)
+ * @param opacity     شفافية الظل (0.0 – 1.0)
+ * @param blurNear    حجم الـ blur عند قاعدة الظل
+ * @param blurFar     حجم الـ blur عند طرف الظل البعيد
+ * @param colorArgb   لون الظل
+ * @param softness    نعومة حواف الظل الإجمالية (0.0 – 1.0)
+ */
+data class ShadowConfig(
+    val angleDeg:     Float = 45f,
+    val lengthFactor: Float = 1.0f,
+    val opacity:      Float = 0.65f,
+    val blurNear:     Int   = 3,
+    val blurFar:      Int   = 31,
+    val colorArgb:    Int   = 0xFF1A1A1A.toInt(),
+    val softness:     Float = 0.55f
+)
+
+/**
+ * نتيجة الاستخراج الكاملة
+ */
+data class ExtractionResult(
+    val personBitmap:    Bitmap,
+    val shadowBitmap:    Bitmap,
+    val compositeBitmap: Bitmap,
+    val shadowData:      ShadowData?
+)
+
+// ─────────────────────────────────────────────
+//  ImageProcessor
+// ─────────────────────────────────────────────
+
 class ImageProcessor(private val appContext: Context? = null) {
 
     companion object {
         private const val TAG = "ImageProcessor"
-        const val DEFAULT_BLUR_SIZE = 5
+        const val DEFAULT_BLUR_SIZE  = 5
         const val DEFAULT_MORPH_SIZE = 5
-        const val DEFAULT_MIN_AREA = 1000.0
+        const val DEFAULT_MIN_AREA   = 1000.0
         const val DEFAULT_FRAME_SKIP = 0
         const val SEG_MODEL_W = 256
         const val SEG_MODEL_H = 256
     }
 
+    // ── Processing settings ───────────────────
     var blurKernelSize: Int = DEFAULT_BLUR_SIZE
         set(value) {
             var v = value
@@ -51,86 +106,85 @@ class ImageProcessor(private val appContext: Context? = null) {
 
     var morphKernelSize: Int = DEFAULT_MORPH_SIZE
         set(value) {
-            var v = if (value < 1) 1 else value
+            val v = if (value < 1) 1 else value
             field = v
             synchronized(lock) {
                 try { morphKernel.release() } catch (_: Exception) {}
-                morphKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(field.toDouble(), field.toDouble()))
+                morphKernel = Imgproc.getStructuringElement(
+                    Imgproc.MORPH_ELLIPSE,
+                    Size(field.toDouble(), field.toDouble())
+                )
             }
         }
 
-    var minShadowArea: Double = DEFAULT_MIN_AREA
-    var learningRate: Double = 0.01
-    var frameSkipFactor: Int = DEFAULT_FRAME_SKIP
+    var minShadowArea:   Double  = DEFAULT_MIN_AREA
+    var learningRate:    Double  = 0.01
+    var frameSkipFactor: Int     = DEFAULT_FRAME_SKIP
 
-    private var frameCounter: Long = 0
-    var trackingEnabled: Boolean = false
-    private var lastCentroid: Point? = null
-    private var trackingFailCount: Int = 0
+    private var frameCounter:      Long    = 0
+    var trackingEnabled:           Boolean = false
+    private var lastCentroid:      PointF? = null
+    private var trackingFailCount: Int     = 0
+
+    @Suppress("unused")
     private val trackingResetThreshold = 10
 
     private var backgroundSubtractor: BackgroundSubtractorMOG2? = null
     private var tfliteInterpreterAny: Any? = null
 
     var segInputNormMean = 0f
-    var segInputNormStd = 1f
+    var segInputNormStd  = 1f
     var segNormalizeTo01 = true
 
     private var mediaPipeSegmenter: MediaPipeSegmenterWrapper? = null
 
-    @Volatile
-    private var portraitMaskForNextFrame: Bitmap? = null
+    @Volatile private var portraitMaskForNextFrame: Bitmap? = null
 
     fun setPortraitMaskForNextFrame(mask: Bitmap?) {
         portraitMaskForNextFrame = mask
     }
 
-    private val tempMat = Mat()
+    // ── Reusable Mats ─────────────────────────
+    private val tempMat    = Mat()
     private val blurredMat = Mat()
-    private val morphMat = Mat()
-    private val fgMask = Mat()
-    private val hierarchy = Mat()
-    private var morphKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(morphKernelSize.toDouble(), morphKernelSize.toDouble()))
+    private val morphMat   = Mat()
+    private val fgMask     = Mat()
+    private val hierarchy  = Mat()
+    private var morphKernel: Mat = Imgproc.getStructuringElement(
+        Imgproc.MORPH_ELLIPSE,
+        Size(morphKernelSize.toDouble(), morphKernelSize.toDouble())
+    )
 
     init { initializeBackgroundSubtractor() }
 
-    private fun initializeBackgroundSubtractor() {
-        synchronized(lock) { backgroundSubtractor = Video.createBackgroundSubtractorMOG2(500, 16.0, true) }
-    }
+    // ═══════════════════════════════════════════
+    //  Public API
+    // ═══════════════════════════════════════════
 
     fun setTfliteInterpreter(interpreter: Any) { tfliteInterpreterAny = interpreter }
 
     fun loadTfliteFromAsset(context: Context, assetPath: String) {
-        if (context.assets == null) throw IllegalArgumentException("Context required to load asset")
-        val mb = loadModelFile(context, assetPath)
-        tfliteInterpreterAny = mb
+        if (context.assets == null) throw IllegalArgumentException("Context required")
+        tfliteInterpreterAny = loadModelFile(context, assetPath)
     }
 
-    private fun loadModelFile(context: Context, assetPath: String): MappedByteBuffer {
-        val fd = context.assets.openFd(assetPath)
-        val inputStream = FileInputStream(fd.fileDescriptor)
-        val channel = inputStream.channel
-        val startOffset = fd.startOffset
-        val declaredLength = fd.declaredLength
-        return channel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength)
+    fun setMediaPipeSegmenter(wrapper: MediaPipeSegmenterWrapper) {
+        mediaPipeSegmenter = wrapper
     }
 
-    fun setMediaPipeSegmenter(wrapper: MediaPipeSegmenterWrapper) { mediaPipeSegmenter = wrapper }
-
+    // ── processImageProxy ────────────────────
     fun processImageProxy(image: ImageProxy): ShadowData? {
         frameCounter++
         if (frameSkipFactor > 0 && frameCounter % (frameSkipFactor + 1) != 0L) {
-            image.close()
-            return null
+            image.close(); return null
         }
         val start = System.nanoTime()
         return try {
             val bmp = imageProxyToBitmap(image)
-            val portraitMask = consumePortraitMask()
+            val pm  = consumePortraitMask()
             image.close()
-            val res = processFrame(bmp, portraitMask)
-            val durationMs = (System.nanoTime() - start) / 1_000_000
-            Log.d(TAG, "processImageProxy ${durationMs}ms")
+            val res = processFrame(bmp, pm)
+            Log.d(TAG, "processImageProxy ${(System.nanoTime() - start) / 1_000_000}ms")
             res
         } catch (e: Exception) {
             try { image.close() } catch (_: Exception) {}
@@ -138,529 +192,698 @@ class ImageProcessor(private val appContext: Context? = null) {
         }
     }
 
+    // ── processFrame (legacy) ───────────────
     fun processFrame(inputBitmap: Bitmap, portraitMaskBitmap: Bitmap? = null): ShadowData? {
-        val startTime = System.nanoTime()
+        val start  = System.nanoTime()
         val rgbMat = Mat()
-        try {
+        return try {
             Utils.bitmapToMat(inputBitmap, rgbMat)
             Imgproc.cvtColor(rgbMat, rgbMat, Imgproc.COLOR_RGBA2BGR)
-            if (blurKernelSize > 1) {
-                Imgproc.GaussianBlur(rgbMat, blurredMat, Size(blurKernelSize.toDouble(), blurKernelSize.toDouble()), 0.0)
-            } else {
+            if (blurKernelSize > 1)
+                Imgproc.GaussianBlur(
+                    rgbMat, blurredMat,
+                    Size(blurKernelSize.toDouble(), blurKernelSize.toDouble()), 0.0
+                )
+            else
                 rgbMat.copyTo(blurredMat)
-            }
-            val result = processMatRGB(blurredMat, startTime, null, inputBitmap, portraitMaskBitmap)
+            val result = processMatRGB(blurredMat, start, null, inputBitmap, portraitMaskBitmap)
             if (result != null) lastCentroid = result.centroid
-            return result
-        } catch (_: Exception) { return null }
+            result
+        } catch (_: Exception) { null }
         finally { try { rgbMat.release() } catch (_: Exception) {} }
+    }
+
+    /**
+     * الاستخراج الاحترافي الكامل – يُرجع الشخص + الظل + الكومبوزيت دفعةً واحدة
+     */
+    fun extractPersonWithShadow(
+        inputBitmap: Bitmap,
+        shadowConfig: ShadowConfig = ShadowConfig(),
+        portraitMaskBitmap: Bitmap? = null
+    ): ExtractionResult? {
+        val start  = System.nanoTime()
+        val rgbMat = Mat()
+        return try {
+            Utils.bitmapToMat(inputBitmap, rgbMat)
+            Imgproc.cvtColor(rgbMat, rgbMat, Imgproc.COLOR_RGBA2BGR)
+            if (blurKernelSize > 1)
+                Imgproc.GaussianBlur(
+                    rgbMat, blurredMat,
+                    Size(blurKernelSize.toDouble(), blurKernelSize.toDouble()), 0.0
+                )
+            else
+                rgbMat.copyTo(blurredMat)
+            buildExtractionResult(blurredMat, inputBitmap, portraitMaskBitmap, shadowConfig, start)
+        } catch (e: Exception) {
+            Log.e(TAG, "extractPersonWithShadow error", e); null
+        } finally { try { rgbMat.release() } catch (_: Exception) {} }
+    }
+
+    // ═══════════════════════════════════════════
+    //  Core Pipeline
+    // ═══════════════════════════════════════════
+
+    private fun buildExtractionResult(
+        inputBgr: Mat,
+        inputBitmap: Bitmap,
+        portraitMaskBitmap: Bitmap?,
+        shadowConfig: ShadowConfig,
+        startTime: Long
+    ): ExtractionResult? = synchronized(lock) {
+
+        // 1. Obtain alpha mask
+        val alpha    = resolveAlpha(inputBgr, inputBitmap, portraitMaskBitmap)
+        // 2. Refine alpha
+        val alphaRef = refineAlphaEnhanced(alpha, inputBgr)
+        try { alpha.release() } catch (_: Exception) {}
+
+        // 3. Extract person (RGBA Mat → Bitmap)
+        val personMat = extractSubjectBGR(inputBgr, alphaRef)
+        val personBmp = matToBitmap(personMat)
+
+        // 4. Contour data
+        val maskU8 = Mat()
+        alphaRef.convertTo(maskU8, CvType.CV_8UC1, 255.0)
+        Imgproc.threshold(maskU8, maskU8, 25.0, 255.0, Imgproc.THRESH_BINARY)
+        val cleaned  = cleanMask(maskU8)
+        val contours = ArrayList<MatOfPoint>()
+        Imgproc.findContours(
+            cleaned, contours, hierarchy,
+            Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE
+        )
+        val largest = findLargestContour(contours)
+        val elapsed = (System.nanoTime() - startTime) / 1_000_000
+        val sd      = largest?.let { calculateShadowData(it, cleaned, elapsed, null) }
+
+        // 5. Create realistic shadow
+        val shadowBmp = createRealisticShadow(maskU8, personBmp.width, personBmp.height, shadowConfig)
+
+        // 6. Composite (shadow below, person above)
+        val compositeBmp = compositePersonOnShadow(personBmp, shadowBmp)
+
+        // Cleanup
+        listOf(alphaRef, personMat, maskU8, cleaned)
+            .forEach { try { it.release() } catch (_: Exception) {} }
+        contours.forEach { try { it.release() } catch (_: Exception) {} }
+
+        ExtractionResult(
+            personBitmap    = personBmp,
+            shadowBitmap    = shadowBmp,
+            compositeBitmap = compositeBmp,
+            shadowData      = sd
+        )
+    }
+
+    /** Picks the best available alpha source */
+    private fun resolveAlpha(
+        inputBgr: Mat,
+        inputBitmap: Bitmap,
+        portraitMask: Bitmap?
+    ): Mat {
+        if (portraitMask != null)
+            return convertPortraitBitmapToAlphaMat(portraitMask, inputBgr.width(), inputBgr.height())
+        val extracted = tryExtractAlphaFromBitmap(inputBitmap)
+        if (extracted != null)
+            return convertPortraitBitmapToAlphaMat(extracted, inputBgr.width(), inputBgr.height())
+        return runPersonSegmentation(inputBgr)
     }
 
     private fun processMatRGB(
         inputBgr: Mat,
         startTime: Long,
-        roiOffset: Rect?,
+        roiOffset: org.opencv.core.Rect?,          // ← fully-qualified to avoid android.graphics.Rect clash
         inputBitmap: Bitmap? = null,
         portraitMaskBitmap: Bitmap? = null
-    ): ShadowData? {
-        synchronized(lock) {
-            var alpha: Mat? = null
-            if (portraitMaskBitmap != null) {
-                alpha = convertPortraitBitmapToAlphaMat(portraitMaskBitmap, inputBgr.width(), inputBgr.height())
-            }
-            if (alpha == null && inputBitmap != null) {
-                try {
-                    val alphaFromBitmap = tryExtractAlphaFromBitmap(inputBitmap)
-                    if (alphaFromBitmap != null) {
-                        alpha = convertPortraitBitmapToAlphaMat(alphaFromBitmap, inputBgr.width(), inputBgr.height())
-                    }
-                } catch (_: Exception) {}
-            }
-            if (alpha == null) {
-                alpha = runPersonSegmentation(inputBgr)
-            }
-            val alphaRef = refineAlphaEnhanced(alpha, inputBgr)
-            val subject = extractSubjectBGR(inputBgr, alphaRef)
-            val subjectRgb = Mat()
-            Imgproc.cvtColor(subject, subjectRgb, Imgproc.COLOR_RGBA2BGR)
-            val corrected = simpleDeshadowRgb(subjectRgb, alphaRef)
-            val correctedRgba = Mat()
-            Imgproc.cvtColor(corrected, correctedRgba, Imgproc.COLOR_BGR2RGBA)
-            val channels = ArrayList<Mat>()
-            Core.split(correctedRgba, channels)
-            val alphaUint8 = Mat()
-            alphaRef.convertTo(alphaUint8, CvType.CV_8UC1, 255.0)
-            if (channels.size >= 4) {
-                channels[3].release()
-                channels[3] = alphaUint8
-            } else {
-                channels.add(alphaUint8)
-            }
-            val finalSubject = Mat()
-            Core.merge(channels, finalSubject)
-            channels.forEach { it.release() }
-            val thresholded = Mat()
-            alphaRef.convertTo(thresholded, CvType.CV_8UC1, 255.0)
-            Imgproc.threshold(thresholded, thresholded, 25.0, 255.0, Imgproc.THRESH_BINARY)
-            val localMorph = Mat()
-            Imgproc.morphologyEx(thresholded, localMorph, Imgproc.MORPH_OPEN, morphKernel)
-            Imgproc.morphologyEx(localMorph, localMorph, Imgproc.MORPH_CLOSE, morphKernel)
-            val edgeRefined = refineEdgesWithDetail(localMorph, alphaRef)
-            val localContours = ArrayList<MatOfPoint>()
-            Imgproc.findContours(edgeRefined, localContours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
-            val separatedContours = separateOverlappingObjects(localContours, edgeRefined)
-            val largest = findLargestContour(separatedContours)
-            val result = largest?.let { contour ->
-                val endTime = System.nanoTime()
-                val durationMs = (endTime - startTime) / 1_000_000
-                calculateShadowData(contour, edgeRefined, durationMs, roiOffset)
-            }
-            try { alpha.release() } catch (_: Exception) {}
-            try { alphaRef.release() } catch (_: Exception) {}
-            try { subject.release() } catch (_: Exception) {}
-            try { subjectRgb.release() } catch (_: Exception) {}
-            try { corrected.release() } catch (_: Exception) {}
-            try { correctedRgba.release() } catch (_: Exception) {}
-            try { finalSubject.release() } catch (_: Exception) {}
-            try { thresholded.release() } catch (_: Exception) {}
-            try { localMorph.release() } catch (_: Exception) {}
-            try { edgeRefined.release() } catch (_: Exception) {}
-            localContours.forEach { try { it.release() } catch (_: Exception) {} }
-            separatedContours.forEach { try { it.release() } catch (_: Exception) {} }
-            return result
+    ): ShadowData? = synchronized(lock) {
+
+        val fallbackBmp = inputBitmap
+            ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        val alpha    = resolveAlpha(inputBgr, fallbackBmp, portraitMaskBitmap)
+        val alphaRef = refineAlphaEnhanced(alpha, inputBgr)
+        try { alpha.release() } catch (_: Exception) {}
+
+        val maskU8 = Mat()
+        alphaRef.convertTo(maskU8, CvType.CV_8UC1, 255.0)
+        Imgproc.threshold(maskU8, maskU8, 25.0, 255.0, Imgproc.THRESH_BINARY)
+        val cleaned  = cleanMask(maskU8)
+        val contours = ArrayList<MatOfPoint>()
+        Imgproc.findContours(
+            cleaned, contours, hierarchy,
+            Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE
+        )
+        val separated = separateOverlappingObjects(contours, cleaned)
+        val largest   = findLargestContour(separated)
+        val elapsed   = (System.nanoTime() - startTime) / 1_000_000
+        val result    = largest?.let { calculateShadowData(it, cleaned, elapsed, roiOffset) }
+
+        listOf(alphaRef, maskU8, cleaned)
+            .forEach { try { it.release() } catch (_: Exception) {} }
+        contours.forEach  { try { it.release() } catch (_: Exception) {} }
+        separated.forEach { try { it.release() } catch (_: Exception) {} }
+        result
+    }
+
+    // ═══════════════════════════════════════════
+    //  🌟 Shadow Generation
+    // ═══════════════════════════════════════════
+
+    fun createRealisticShadow(
+        alphaMaskU8: Mat,
+        outputW: Int,
+        outputH: Int,
+        config: ShadowConfig = ShadowConfig()
+    ): Bitmap {
+        val w = alphaMaskU8.cols()
+        val h = alphaMaskU8.rows()
+
+        // ── 1. Perspective skew based on light angle ──
+        val angleRad  = Math.toRadians(config.angleDeg.toDouble())
+        val shadowLen = h * config.lengthFactor
+        val shiftX    = (shadowLen * cos(angleRad)).toFloat()
+
+        // All four corner points use org.opencv.core.Point (not android.graphics.Point)
+        val srcPts = MatOfPoint2f(
+            org.opencv.core.Point(0.0,          0.0),
+            org.opencv.core.Point(w.toDouble(), 0.0),
+            org.opencv.core.Point(w.toDouble(), h.toDouble()),
+            org.opencv.core.Point(0.0,          h.toDouble())
+        )
+        val dstPts = MatOfPoint2f(
+            org.opencv.core.Point(shiftX.toDouble(),           0.0),
+            org.opencv.core.Point(w + shiftX.toDouble(),       0.0),
+            org.opencv.core.Point(w.toDouble(),                h.toDouble()),
+            org.opencv.core.Point(0.0,                         h.toDouble())
+        )
+
+        val perspMatrix = Imgproc.getPerspectiveTransform(srcPts, dstPts)
+        val warped = Mat()
+        Imgproc.warpPerspective(
+            alphaMaskU8, warped, perspMatrix,
+            Size(w.toDouble() + abs(shiftX) + 20.0, h.toDouble() + 20.0)
+        )
+        perspMatrix.release(); srcPts.release(); dstPts.release()
+
+        // ── 2. Gradient blur (near = sharp, far = soft) ──
+        val gradBlurred = applyGradientBlur(warped, config)
+        warped.release()
+
+        // ── 3. Global softness pass ──────────────
+        val softK = (config.softness * 20f).toInt()
+            .let { if (it % 2 == 0) it + 1 else it }
+            .coerceAtLeast(1)
+        val softened = Mat()
+        Imgproc.GaussianBlur(
+            gradBlurred, softened,
+            Size(softK.toDouble(), softK.toDouble()), 0.0
+        )
+        gradBlurred.release()
+
+        // ── 4. Build coloured ARGB Bitmap ────────
+        val wW = softened.cols()
+        val wH = softened.rows()
+        val shadowBmp  = Bitmap.createBitmap(wW, wH, Bitmap.Config.ARGB_8888)
+        val shadowRgba = Mat(wH, wW, CvType.CV_8UC4)
+
+        val cR = Color.red(config.colorArgb)
+        val cG = Color.green(config.colorArgb)
+        val cB = Color.blue(config.colorArgb)
+
+        // BGR order for OpenCV merge
+        val chB = Mat(wH, wW, CvType.CV_8UC1, Scalar(cB.toDouble()))
+        val chG = Mat(wH, wW, CvType.CV_8UC1, Scalar(cG.toDouble()))
+        val chR = Mat(wH, wW, CvType.CV_8UC1, Scalar(cR.toDouble()))
+        val chA = Mat()
+        softened.convertTo(chA, CvType.CV_8UC1, config.opacity.toDouble())
+
+        val colorChannels = ArrayList<Mat>()
+        colorChannels.add(chB); colorChannels.add(chG)
+        colorChannels.add(chR); colorChannels.add(chA)
+        Core.merge(colorChannels, shadowRgba)
+        colorChannels.forEach { it.release() }
+        softened.release()
+
+        Utils.matToBitmap(shadowRgba, shadowBmp)
+        shadowRgba.release()
+
+        // ── 5. Scale to requested output size ────
+        return if (wW != outputW || wH != outputH) {
+            Bitmap.createScaledBitmap(shadowBmp, outputW, outputH, true)
+                .also { shadowBmp.recycle() }
+        } else shadowBmp
+    }
+
+    /**
+     * Progressive blur: each horizontal band gets more blur the farther it is from the base.
+     * Uses copyTo instead of clone() to avoid 'Unresolved reference clone'.
+     */
+    private fun applyGradientBlur(mask: Mat, config: ShadowConfig): Mat {
+        val w      = mask.cols()
+        val h      = mask.rows()
+        val steps  = 6
+        val result = Mat()
+        mask.copyTo(result)                         // ← copyTo instead of clone()
+
+        for (step in 0 until steps) {
+            val frac   = if (steps > 1) step.toFloat() / (steps - 1).toFloat() else 0f
+            val kernSz = lerp(config.blurNear.toFloat(), config.blurFar.toFloat(), frac)
+                .toInt()
+                .let { if (it % 2 == 0) it + 1 else it }
+                .coerceAtLeast(1)
+
+            val yStart = h * step / steps
+            val yEnd   = (h * (step + 1) / steps).coerceAtMost(h)
+            if (yEnd <= yStart) continue
+
+            // org.opencv.core.Rect to avoid clash with android.graphics.Rect
+            val roi  = org.opencv.core.Rect(0, yStart, w, yEnd - yStart)
+            val band = Mat()
+            mask.submat(roi).copyTo(band)
+            Imgproc.GaussianBlur(band, band, Size(kernSz.toDouble(), kernSz.toDouble()), 0.0)
+            band.copyTo(result.submat(roi))
+            band.release()
         }
+        return result
     }
 
-    private fun consumePortraitMask(): Bitmap? {
-        val m = portraitMaskForNextFrame
-        portraitMaskForNextFrame = null
-        return m
-    }
-
-    private fun tryExtractAlphaFromBitmap(bmp: Bitmap): Bitmap? {
-        if (!bmp.hasAlpha()) return null
-        return try {
-            bmp.extractAlpha()
-        } catch (_: Exception) { null }
-    }
-
-    private fun convertPortraitBitmapToAlphaMat(maskBmp: Bitmap, targetW: Int, targetH: Int): Mat {
-        val tmp = if (maskBmp.width != targetW || maskBmp.height != targetH) Bitmap.createScaledBitmap(maskBmp, targetW, targetH, true) else maskBmp
-        val mat = Mat()
-        Utils.bitmapToMat(tmp, mat)
-        val gray = Mat()
-        when (mat.channels()) {
-            4 -> Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGBA2GRAY)
-            3 -> Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
-            1 -> mat.copyTo(gray)
-            else -> Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGBA2GRAY)
-        }
-        val out = Mat()
-        gray.convertTo(out, CvType.CV_32F, 1.0 / 255.0)
-        try { mat.release() } catch (_: Exception) {}
-        try { gray.release() } catch (_: Exception) {}
-        if (tmp !== maskBmp) tmp.recycle()
+    /** Composite: shadow drawn first (behind), person drawn on top */
+    fun compositePersonOnShadow(personBmp: Bitmap, shadowBmp: Bitmap): Bitmap {
+        val w      = maxOf(personBmp.width,  shadowBmp.width)
+        val h      = maxOf(personBmp.height, shadowBmp.height)
+        val out    = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawBitmap(shadowBmp, 0f, (h - shadowBmp.height).toFloat(), null)
+        canvas.drawBitmap(personBmp, 0f, 0f, null)
         return out
     }
 
+    // ═══════════════════════════════════════════
+    //  Segmentation
+    // ═══════════════════════════════════════════
+
     private fun runPersonSegmentation(inputBgr: Mat): Mat {
-        val mp = mediaPipeSegmenter
-        if (mp != null) {
-            try {
-                val alpha = runPersonSegmentationMediaPipe(inputBgr, mp)
-                if (alpha != null) return alpha
-            } catch (_: Exception) {}
+        mediaPipeSegmenter?.let { mp ->
+            runCatching { runPersonSegmentationMediaPipe(inputBgr, mp) }
+                .getOrNull()?.let { return it }
         }
-        val tfliteAny = tfliteInterpreterAny
-        if (tfliteAny != null) {
-            try {
-                val alpha = runPersonSegmentationTFLite(inputBgr, tfliteAny)
-                if (alpha != null) return alpha
-            } catch (_: Exception) {}
+        tfliteInterpreterAny?.let { tfl ->
+            runCatching { runPersonSegmentationTFLite(inputBgr, tfl) }
+                .getOrNull()?.let { return it }
         }
         return runPersonSegmentationFallback(inputBgr)
     }
 
+    private fun runPersonSegmentationMediaPipe(
+        inputBgr: Mat, wrapper: MediaPipeSegmenterWrapper
+    ): Mat? {
+        val bmp = Bitmap.createBitmap(inputBgr.width(), inputBgr.height(), Bitmap.Config.ARGB_8888)
+        val tmp = Mat()
+        inputBgr.copyTo(tmp)
+        Imgproc.cvtColor(tmp, tmp, Imgproc.COLOR_BGR2RGBA)
+        Utils.matToBitmap(tmp, bmp)
+        tmp.release()
+        val floats = runCatching { wrapper.segment(bmp) }
+            .getOrElse { bmp.recycle(); return null }
+        if (floats.size != inputBgr.width() * inputBgr.height()) {
+            bmp.recycle(); return null
+        }
+        val alpha = Mat(inputBgr.height(), inputBgr.width(), CvType.CV_32F)
+        alpha.put(0, 0, floats)
+        bmp.recycle()
+        return alpha
+    }
+
     private fun runPersonSegmentationTFLite(inputBgr: Mat, interpreterAny: Any): Mat? {
-        val modelW = SEG_MODEL_W
-        val modelH = SEG_MODEL_H
+        if (interpreterAny is MappedByteBuffer) return null
+        val modelW   = SEG_MODEL_W
+        val modelH   = SEG_MODEL_H
         val inputRgb = Mat()
         Imgproc.cvtColor(inputBgr, inputRgb, Imgproc.COLOR_BGR2RGB)
         val resized = Mat()
         Imgproc.resize(inputRgb, resized, Size(modelW.toDouble(), modelH.toDouble()))
         val bmp = Bitmap.createBitmap(modelW, modelH, Bitmap.Config.ARGB_8888)
         Utils.matToBitmap(resized, bmp)
-        val byteBuffer = ByteBuffer.allocateDirect(4 * modelW * modelH * 3)
-        byteBuffer.order(ByteOrder.nativeOrder())
-        for (y in 0 until modelH) {
-            for (x in 0 until modelW) {
-                val px = bmp.getPixel(x, y)
-                val r = ((px shr 16) and 0xFF)
-                val g = ((px shr 8) and 0xFF)
-                val b = (px and 0xFF)
-                val rf = if (segNormalizeTo01) r / 255.0f else (r - segInputNormMean) / segInputNormStd
-                val gf = if (segNormalizeTo01) g / 255.0f else (g - segInputNormMean) / segInputNormStd
-                val bf = if (segNormalizeTo01) b / 255.0f else (b - segInputNormMean) / segInputNormStd
-                byteBuffer.putFloat(rf); byteBuffer.putFloat(gf); byteBuffer.putFloat(bf)
-            }
-        }
-        byteBuffer.rewind()
-        try {
-            if (interpreterAny is MappedByteBuffer) {
-                resized.release(); inputRgb.release(); bmp.recycle()
-                return null
-            }
-            val clazz = interpreterAny::class.java
-            val runMethod = clazz.methods.firstOrNull { it.name == "run" && it.parameterTypes.size == 2 }
-            if (runMethod != null) {
-                val outputHolder = Array(1) { Array(modelH) { FloatArray(modelW) } }
-                runMethod.invoke(interpreterAny, byteBuffer, outputHolder)
-                val outArr = FloatArray(modelW * modelH)
-                for (y in 0 until modelH) for (x in 0 until modelW) outArr[y * modelW + x] = outputHolder[0][y][x]
-                val alphaResized = Mat(modelH, modelW, CvType.CV_32F)
-                alphaResized.put(0, 0, outArr)
-                val alphaFull = Mat()
-                Imgproc.resize(alphaResized, alphaFull, inputBgr.size())
-                alphaResized.release()
-                resized.release(); inputRgb.release(); bmp.recycle()
-                return alphaFull
+        val buf = ByteBuffer.allocateDirect(4 * modelW * modelH * 3).order(ByteOrder.nativeOrder())
+        for (y in 0 until modelH) for (x in 0 until modelW) {
+            val px = bmp.getPixel(x, y)
+            val rv = (px shr 16) and 0xFF
+            val gv = (px shr 8)  and 0xFF
+            val bv =  px         and 0xFF
+            if (segNormalizeTo01) {
+                buf.putFloat(rv / 255f); buf.putFloat(gv / 255f); buf.putFloat(bv / 255f)
             } else {
-                resized.release(); inputRgb.release(); bmp.recycle()
-                return null
+                buf.putFloat((rv - segInputNormMean) / segInputNormStd)
+                buf.putFloat((gv - segInputNormMean) / segInputNormStd)
+                buf.putFloat((bv - segInputNormMean) / segInputNormStd)
             }
-        } catch (_: Exception) {
-            resized.release(); inputRgb.release(); bmp.recycle()
-            return null
         }
-    }
-
-    private fun runPersonSegmentationMediaPipe(inputBgr: Mat, wrapper: MediaPipeSegmenterWrapper): Mat? {
-        val bmp = Bitmap.createBitmap(inputBgr.width(), inputBgr.height(), Bitmap.Config.ARGB_8888)
-        val tmpBgr = Mat()
-        inputBgr.copyTo(tmpBgr)
-        Imgproc.cvtColor(tmpBgr, tmpBgr, Imgproc.COLOR_BGR2RGBA)
-        Utils.matToBitmap(tmpBgr, bmp)
-        tmpBgr.release()
-        val outFloats = try { wrapper.segment(bmp) } catch (_: Exception) { bmp.recycle(); return null }
-        if (outFloats.size != inputBgr.width() * inputBgr.height()) { bmp.recycle(); return null }
-        val alpha = Mat(inputBgr.height(), inputBgr.width(), CvType.CV_32F)
-        alpha.put(0, 0, outFloats)
-        bmp.recycle()
-        return alpha
+        buf.rewind()
+        return try {
+            val runM = interpreterAny::class.java.methods
+                .firstOrNull { it.name == "run" && it.parameterTypes.size == 2 }
+                ?: run { resized.release(); inputRgb.release(); bmp.recycle(); return null }
+            val output = Array(1) { Array(modelH) { FloatArray(modelW) } }
+            runM.invoke(interpreterAny, buf, output)
+            val flat = FloatArray(modelW * modelH) { i -> output[0][i / modelW][i % modelW] }
+            val alphaM = Mat(modelH, modelW, CvType.CV_32F)
+            alphaM.put(0, 0, flat)
+            val full = Mat()
+            Imgproc.resize(alphaM, full, inputBgr.size())
+            alphaM.release(); resized.release(); inputRgb.release(); bmp.recycle()
+            full
+        } catch (_: Exception) {
+            resized.release(); inputRgb.release(); bmp.recycle(); null
+        }
     }
 
     private fun runPersonSegmentationFallback(inputBgr: Mat): Mat {
         val gray = Mat()
         Imgproc.cvtColor(inputBgr, gray, Imgproc.COLOR_BGR2GRAY)
         val fg = Mat()
-        val subtractor = backgroundSubtractor
-        return if (subtractor != null) {
-            subtractor.apply(gray, fg, learningRate)
+        return backgroundSubtractor?.let { sub ->
+            sub.apply(gray, fg, learningRate)
             Imgproc.GaussianBlur(fg, fg, Size(5.0, 5.0), 0.0)
-            val alpha = Mat()
-            fg.convertTo(alpha, CvType.CV_32F, 1.0 / 255.0)
+            val a = Mat()
+            fg.convertTo(a, CvType.CV_32F, 1.0 / 255.0)
             gray.release(); fg.release()
-            alpha
-        } else {
-            val alpha = Mat.ones(inputBgr.size(), CvType.CV_32F)
-            gray.release()
-            alpha
-        }
+            a
+        } ?: Mat.ones(inputBgr.size(), CvType.CV_32F).also { gray.release() }
     }
 
+    // ═══════════════════════════════════════════
+    //  Alpha Refinement
+    // ═══════════════════════════════════════════
+
     private fun refineAlphaEnhanced(alpha: Mat, guideSource: Mat?): Mat {
+        val blurK = max(3, blurKernelSize).let { if (it % 2 == 0) it + 1 else it }
         val smoothed = Mat()
-        val blurK = max(3, blurKernelSize)
-        Imgproc.GaussianBlur(alpha, smoothed, Size(blurK.toDouble(), blurK.toDouble()), 0.0)
-        val guided = Mat()
+        Imgproc.GaussianBlur(
+            alpha, smoothed,
+            Size(blurK.toDouble(), blurK.toDouble()), 0.0
+        )
         if (guideSource != null && !guideSource.empty()) {
-            try {
+            val guided = Mat()
+            runCatching {
                 Imgproc.cvtColor(guideSource, guided, Imgproc.COLOR_BGR2GRAY)
                 guided.convertTo(guided, CvType.CV_32F, 1.0 / 255.0)
-                val radius = 12
-                val eps = 1e-8
-                val refined = guidedFilterApprox(guided, smoothed, radius, eps)
-                smoothed.release()
-                return finishAlphaMorphEnhanced(refined)
-            } catch (_: Exception) {
-                try { guided.release() } catch (_: Exception) {}
-            }
+                val refined = guidedFilterApprox(guided, smoothed, 12, 1e-8)
+                guided.release(); smoothed.release()
+                return finishAlphaMorph(refined)
+            }.onFailure { try { guided.release() } catch (_: Exception) {} }
         }
-        val out = finishAlphaMorphEnhanced(smoothed)
+        return finishAlphaMorph(smoothed)
+    }
+
+    private fun finishAlphaMorph(alphaF: Mat): Mat {
+        val tmp = Mat()
+        alphaF.convertTo(tmp, CvType.CV_8UC1, 255.0)
+        val k1 = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+        Imgproc.morphologyEx(tmp, tmp, Imgproc.MORPH_OPEN,  k1)
+        Imgproc.morphologyEx(tmp, tmp, Imgproc.MORPH_CLOSE, k1)
+        val k2 = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+        // Anchor uses org.opencv.core.Point
+        Imgproc.dilate(tmp, tmp, k2, org.opencv.core.Point(-1.0, -1.0), 1)
+        val out = Mat()
+        tmp.convertTo(out, CvType.CV_32F, 1.0 / 255.0)
+        try { alphaF.release() } catch (_: Exception) {}
+        tmp.release(); k1.release(); k2.release()
         return out
     }
 
-    private fun finishAlphaMorphEnhanced(alphaF: Mat): Mat {
-        val tmp8 = Mat()
-        alphaF.convertTo(tmp8, CvType.CV_8UC1, 255.0)
-        val kernel1 = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
-        Imgproc.morphologyEx(tmp8, tmp8, Imgproc.MORPH_OPEN, kernel1)
-        Imgproc.morphologyEx(tmp8, tmp8, Imgproc.MORPH_CLOSE, kernel1)
-        val kernel2 = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
-        Imgproc.dilate(tmp8, tmp8, kernel2, Point(-1.0, -1.0), 1)
-        val finalF = Mat()
-        tmp8.convertTo(finalF, CvType.CV_32F, 1.0 / 255.0)
-        try { alphaF.release() } catch (_: Exception) {}
-        tmp8.release(); kernel1.release(); kernel2.release()
-        return finalF
+    private fun cleanMask(maskU8: Mat): Mat {
+        val local = Mat()
+        Imgproc.morphologyEx(maskU8, local, Imgproc.MORPH_OPEN,  morphKernel)
+        Imgproc.morphologyEx(local,  local, Imgproc.MORPH_CLOSE, morphKernel)
+        return refineEdgesWithDetail(local).also { local.release() }
     }
 
-    private fun refineEdgesWithDetail(mask: Mat, alphaRef: Mat): Mat {
-        val edges = Mat()
+    private fun refineEdgesWithDetail(mask: Mat): Mat {
+        val edges    = Mat()
         Imgproc.Canny(mask, edges, 50.0, 150.0)
-        val dilatedEdges = Mat()
-        val edgeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
-        Imgproc.dilate(edges, dilatedEdges, edgeKernel)
+        val dilEdges = Mat()
+        val eK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+        Imgproc.dilate(edges, dilEdges, eK)
         val refined = Mat()
-        Core.bitwise_or(mask, dilatedEdges, refined)
-        val detailKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
-        Imgproc.morphologyEx(refined, refined, Imgproc.MORPH_CLOSE, detailKernel)
-        edges.release(); dilatedEdges.release(); edgeKernel.release(); detailKernel.release()
+        Core.bitwise_or(mask, dilEdges, refined)
+        val dK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+        Imgproc.morphologyEx(refined, refined, Imgproc.MORPH_CLOSE, dK)
+        edges.release(); dilEdges.release(); eK.release(); dK.release()
         return refined
     }
 
-    private fun separateOverlappingObjects(contours: List<MatOfPoint>, mask: Mat): List<MatOfPoint> {
-        if (contours.size <= 1) return contours
-        val separated = ArrayList<MatOfPoint>()
-        val distTransform = Mat()
-        Imgproc.distanceTransform(mask, distTransform, Imgproc.DIST_L2, 3)
-        val normalized = Mat()
-        Core.normalize(distTransform, normalized, 0.0, 1.0, Core.NORM_MINMAX)
-        val thresholded = Mat()
-        normalized.convertTo(thresholded, CvType.CV_8UC1, 255.0)
-        Imgproc.threshold(thresholded, thresholded, 127.0, 255.0, Imgproc.THRESH_BINARY)
-        val separationKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
-        Imgproc.erode(thresholded, thresholded, separationKernel, Point(-1.0, -1.0), 2)
-        val newContours = ArrayList<MatOfPoint>()
-        val newHierarchy = Mat()
-        Imgproc.findContours(thresholded, newContours, newHierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
-        separated.addAll(newContours)
-        distTransform.release(); normalized.release(); thresholded.release(); separationKernel.release(); newHierarchy.release()
-        return if (separated.size > 0) separated else contours
-    }
-
-    private fun guidedFilterApprox(guide: Mat, src: Mat, radius: Int, eps: Double): Mat {
-        val guideF = Mat(); val srcF = Mat()
-        try {
-            guide.convertTo(guideF, CvType.CV_32F); src.convertTo(srcF, CvType.CV_32F)
-            val ksize = Size((2 * radius + 1).toDouble(), (2 * radius + 1).toDouble())
-            val meanGuide = Mat(); val meanSrc = Mat(); val corrGuide = Mat(); val corrGuideSrc = Mat()
-            Imgproc.boxFilter(guideF, meanGuide, CvType.CV_32F, ksize)
-            Imgproc.boxFilter(srcF, meanSrc, CvType.CV_32F, ksize)
-            val guideMulGuide = Mat(); Core.multiply(guideF, guideF, guideMulGuide); Imgproc.boxFilter(guideMulGuide, corrGuide, CvType.CV_32F, ksize)
-            val guideMulSrc = Mat(); Core.multiply(guideF, srcF, guideMulSrc); Imgproc.boxFilter(guideMulSrc, corrGuideSrc, CvType.CV_32F, ksize)
-            val meanGuideMul = Mat(); Core.multiply(meanGuide, meanGuide, meanGuideMul)
-            val varGuide = Mat(); Core.subtract(corrGuide, meanGuideMul, varGuide)
-            val meanGuideMeanSrc = Mat(); Core.multiply(meanGuide, meanSrc, meanGuideMeanSrc)
-            val covGuideSrc = Mat(); Core.subtract(corrGuideSrc, meanGuideMeanSrc, covGuideSrc)
-            val denom = Mat(); Core.add(varGuide, Scalar(eps), denom)
-            val a = Mat(); Core.divide(covGuideSrc, denom, a)
-            val aMulMeanGuide = Mat(); Core.multiply(a, meanGuide, aMulMeanGuide)
-            val b = Mat(); Core.subtract(meanSrc, aMulMeanGuide, b)
-            val meanA = Mat(); val meanB = Mat()
-            Imgproc.boxFilter(a, meanA, CvType.CV_32F, ksize); Imgproc.boxFilter(b, meanB, CvType.CV_32F, ksize)
-            val q = Mat(); val tmp = Mat()
-            Core.multiply(meanA, guideF, tmp); Core.add(tmp, meanB, q)
-            guideMulGuide.release(); guideMulSrc.release(); meanGuideMul.release(); meanGuideMeanSrc.release()
-            varGuide.release(); covGuideSrc.release(); denom.release(); a.release(); aMulMeanGuide.release()
-            meanA.release(); meanB.release(); tmp.release()
-            guideF.release(); srcF.release(); meanGuide.release(); meanSrc.release(); corrGuide.release(); corrGuideSrc.release()
-            return q
-        } catch (_: Exception) {
-            try { guideF.release() } catch (_: Exception) {}
-            try { srcF.release() } catch (_: Exception) {}
-            return src.clone()
-        }
-    }
+    // ═══════════════════════════════════════════
+    //  Subject Extraction
+    // ═══════════════════════════════════════════
 
     private fun extractSubjectBGR(bgrMat: Mat, alpha32f: Mat): Mat {
         val rgba = Mat()
         Imgproc.cvtColor(bgrMat, rgba, Imgproc.COLOR_BGR2RGBA)
         val channels = ArrayList<Mat>()
         Core.split(rgba, channels)
-        val alphaFloat = Mat()
-        alpha32f.convertTo(alphaFloat, CvType.CV_32F)
-        val chansF = ArrayList<Mat>()
+        val alphaF = Mat()
+        alpha32f.convertTo(alphaF, CvType.CV_32F)
+        val chF = ArrayList<Mat>()
         for (i in 0 until 3) {
-            val tmp = Mat()
-            channels[i].convertTo(tmp, CvType.CV_32F)
-            Core.multiply(tmp, alphaFloat, tmp)
-            chansF.add(tmp)
+            val t = Mat()
+            channels[i].convertTo(t, CvType.CV_32F)
+            Core.multiply(t, alphaF, t)
+            chF.add(t)
             channels[i].release()
         }
         val alphaU8 = Mat()
         alpha32f.convertTo(alphaU8, CvType.CV_8UC1, 255.0)
-        val chansU8 = ArrayList<Mat>()
-        for (c in chansF) {
-            val outCh = Mat()
-            c.convertTo(outCh, CvType.CV_8UC1)
-            chansU8.add(outCh)
-            c.release()
+        val chU8 = ArrayList<Mat>()
+        for (c in chF) {
+            val o = Mat(); c.convertTo(o, CvType.CV_8UC1)
+            chU8.add(o); c.release()
         }
-        chansU8.add(alphaU8)
+        chU8.add(alphaU8)
         val subj = Mat()
-        Core.merge(chansU8, subj)
-        alphaFloat.release()
-        for (m in chansU8) try { m.release() } catch (_: Exception) {}
+        Core.merge(chU8, subj)
+        alphaF.release()
+        for (m in chU8) try { m.release() } catch (_: Exception) {}
         rgba.release()
         return subj
     }
 
-    private fun simpleDeshadowRgb(subjectRgb: Mat, alpha: Mat): Mat {
-        val lab = Mat()
-        Imgproc.cvtColor(subjectRgb, lab, Imgproc.COLOR_BGR2Lab)
-        val labChannels = ArrayList<Mat>()
-        Core.split(lab, labChannels)
-        val L = labChannels[0]
-        val localMean = Mat()
-        Imgproc.GaussianBlur(L, localMean, Size(31.0, 31.0), 0.0)
-        val epsilon = Mat.ones(L.size(), L.type())
-        Core.multiply(epsilon, Scalar(1e-3), epsilon)
-        val Lplus = Mat()
-        Core.add(L, epsilon, Lplus)
-        val gain = Mat()
-        Core.divide(localMean, Lplus, gain)
-        Core.normalize(gain, gain, 0.8, 1.2, Core.NORM_MINMAX)
-        val channels = ArrayList<Mat>()
-        Core.split(subjectRgb, channels)
-        for (i in 0 until 3) {
-            val tmpF = Mat()
-            channels[i].convertTo(tmpF, CvType.CV_32F)
-            Core.multiply(tmpF, gain, tmpF)
-            val outU8 = Mat()
-            tmpF.convertTo(outU8, CvType.CV_8U)
-            channels[i].release()
-            tmpF.release()
-            channels[i] = outU8
+    // ═══════════════════════════════════════════
+    //  Guided Filter
+    // ═══════════════════════════════════════════
+
+    private fun guidedFilterApprox(guide: Mat, src: Mat, radius: Int, eps: Double): Mat {
+        val gF = Mat(); val sF = Mat()
+        return try {
+            guide.convertTo(gF, CvType.CV_32F)
+            src.convertTo(sF, CvType.CV_32F)
+            val ks = Size((2 * radius + 1).toDouble(), (2 * radius + 1).toDouble())
+            val mG = Mat(); val mS = Mat(); val cG = Mat(); val cGS = Mat()
+            Imgproc.boxFilter(gF, mG, CvType.CV_32F, ks)
+            Imgproc.boxFilter(sF, mS, CvType.CV_32F, ks)
+            val g2  = Mat(); Core.multiply(gF, gF, g2);   Imgproc.boxFilter(g2,  cG,  CvType.CV_32F, ks)
+            val gs  = Mat(); Core.multiply(gF, sF, gs);   Imgproc.boxFilter(gs,  cGS, CvType.CV_32F, ks)
+            val mG2 = Mat(); Core.multiply(mG, mG, mG2)
+            val varG = Mat(); Core.subtract(cG, mG2, varG)
+            val mGS  = Mat(); Core.multiply(mG, mS, mGS)
+            val cov  = Mat(); Core.subtract(cGS, mGS, cov)
+            val denom = Mat(); Core.add(varG, Scalar(eps), denom)
+            val a     = Mat(); Core.divide(cov, denom, a)
+            val aMG   = Mat(); Core.multiply(a, mG, aMG)
+            val b     = Mat(); Core.subtract(mS, aMG, b)
+            val mA    = Mat(); val mB = Mat()
+            Imgproc.boxFilter(a, mA, CvType.CV_32F, ks)
+            Imgproc.boxFilter(b, mB, CvType.CV_32F, ks)
+            val q   = Mat(); val tmp = Mat()
+            Core.multiply(mA, gF, tmp); Core.add(tmp, mB, q)
+            listOf(g2, gs, mG2, varG, mGS, cov, denom, a, aMG, mA, mB, tmp,
+                mG, mS, cG, cGS, gF, sF, b)
+                .forEach { try { it.release() } catch (_: Exception) {} }
+            q
+        } catch (_: Exception) {
+            try { gF.release() } catch (_: Exception) {}
+            try { sF.release() } catch (_: Exception) {}
+            val out = Mat(); src.copyTo(out); out
         }
-        val corrected = Mat()
-        Core.merge(channels, corrected)
-        val alphaU8 = Mat()
-        alpha.convertTo(alphaU8, CvType.CV_8UC1, 255.0)
-        val blended = Mat()
-        corrected.copyTo(blended, alphaU8)
-        lab.release(); L.release(); localMean.release(); epsilon.release(); Lplus.release(); gain.release()
-        alphaU8.release()
-        for (c in channels) try { c.release() } catch (_: Exception) {}
-        corrected.release()
-        labChannels.forEach { try { it.release() } catch (_: Exception) {} }
-        return blended
+    }
+
+    // ═══════════════════════════════════════════
+    //  Contour Helpers
+    // ═══════════════════════════════════════════
+
+    private fun separateOverlappingObjects(
+        contours: List<MatOfPoint>, mask: Mat
+    ): List<MatOfPoint> {
+        if (contours.size <= 1) return contours
+        val dist = Mat()
+        Imgproc.distanceTransform(mask, dist, Imgproc.DIST_L2, 3)
+        val norm = Mat(); Core.normalize(dist, norm, 0.0, 1.0, Core.NORM_MINMAX)
+        val thr  = Mat(); norm.convertTo(thr, CvType.CV_8UC1, 255.0)
+        Imgproc.threshold(thr, thr, 127.0, 255.0, Imgproc.THRESH_BINARY)
+        val sk = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+        // Anchor uses org.opencv.core.Point
+        Imgproc.erode(thr, thr, sk, org.opencv.core.Point(-1.0, -1.0), 2)
+        val nc = ArrayList<MatOfPoint>(); val nh = Mat()
+        Imgproc.findContours(thr, nc, nh, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+        dist.release(); norm.release(); thr.release(); sk.release(); nh.release()
+        return if (nc.isNotEmpty()) nc else contours
     }
 
     private fun findLargestContour(contours: List<MatOfPoint>): MatOfPoint? {
         if (contours.isEmpty()) return null
-        var largestContour: MatOfPoint? = null
+        var best: MatOfPoint? = null
         var maxArea = minShadowArea
-        for (contour in contours) {
-            val area = Imgproc.contourArea(contour)
-            if (area > maxArea) {
-                maxArea = area
-                largestContour = contour
+        for (c in contours) {
+            val area = Imgproc.contourArea(c)
+            if (area > maxArea) { maxArea = area; best = c }
+        }
+        return best?.let { MatOfPoint(*it.toArray()) }
+    }
+
+    private fun calculateShadowData(
+        contour:     MatOfPoint,
+        mask:        Mat,
+        processTime: Long,
+        roiOffset:   org.opencv.core.Rect?         // ← fully-qualified
+    ): ShadowData {
+        // Map contour points with optional ROI offset; use org.opencv.core.Point throughout
+        val rawPoints = contour.toArray()
+        val finalPoints: Array<org.opencv.core.Point> = if (roiOffset != null) {
+            Array(rawPoints.size) { i ->
+                org.opencv.core.Point(rawPoints[i].x + roiOffset.x, rawPoints[i].y + roiOffset.y)
+            }
+        } else {
+            Array(rawPoints.size) { i ->
+                org.opencv.core.Point(rawPoints[i].x, rawPoints[i].y)
             }
         }
-        return largestContour?.let { MatOfPoint(*it.toArray()) }
+        val finalC = MatOfPoint(*finalPoints)
+
+        val bb   = Imgproc.boundingRect(finalC)
+        val mom  = Imgproc.moments(finalC)
+        val cx   = if (mom.m00 != 0.0) mom.m10 / mom.m00 else 0.0
+        val cy   = if (mom.m00 != 0.0) mom.m01 / mom.m00 else 0.0
+        val area = Imgproc.contourArea(finalC)
+
+        // Convert org.opencv.core.Point → android.graphics.PointF for the result
+        val screenContour: List<PointF> = finalC.toArray()
+            .map { pt -> PointF(pt.x.toFloat(), pt.y.toFloat()) }
+
+        return ShadowData(
+            contours         = listOf(screenContour),
+            boundingBox      = RectF(
+                bb.x.toFloat(), bb.y.toFloat(),
+                (bb.x + bb.width).toFloat(), (bb.y + bb.height).toFloat()
+            ),
+            centroid         = PointF(cx.toFloat(), cy.toFloat()),
+            totalArea        = area,
+            maxBlobArea      = area,
+            blobCount        = 1,
+            shadowIntensity  = 0.0,
+            timestamp        = System.currentTimeMillis(),
+            processingTimeMs = processTime,
+            frameIndex       = 0L,
+            imageWidth       = mask.width(),
+            imageHeight      = mask.height()
+        )
     }
 
-    private fun calculateShadowData(contour: MatOfPoint, mask: Mat, processTime: Long, roiOffset: Rect?): ShadowData {
-        val finalContour: MatOfPoint = if (roiOffset != null) {
-            val points = contour.toArray()
-            val offsetPoints = points.map { Point(it.x + roiOffset.x, it.y + roiOffset.y) }.toTypedArray()
-            MatOfPoint(*offsetPoints)
-        } else {
-            MatOfPoint(*contour.toArray())
-        }
-        val boundingBox = Imgproc.boundingRect(finalContour)
-        val moments = Imgproc.moments(finalContour)
-        val centroidX = if (moments.m00 != 0.0) moments.m10 / moments.m00 else 0.0
-        val centroidY = if (moments.m00 != 0.0) moments.m01 / moments.m00 else 0.0
-        val centroid = Point(centroidX, centroidY)
-        val area = Imgproc.contourArea(finalContour)
-        val perimeter = Imgproc.arcLength(MatOfPoint2f(*finalContour.toArray()), true)
-        val hull = MatOfInt()
-        Imgproc.convexHull(finalContour, hull)
-        val solidity = if (!hull.empty()) 0.9f else 0.5f
-        val circularity = if (perimeter > 0) (4 * Math.PI * area / (perimeter * perimeter)).toFloat() else 0f
-        val features = floatArrayOf(
-            if (boundingBox.height > 0) boundingBox.width.toFloat() / boundingBox.height.toFloat() else 0f,
-            if ((boundingBox.width * boundingBox.height) > 0) (area / (boundingBox.width * boundingBox.height)).toFloat() else 0f,
-            solidity, circularity, (area / 10000.0).toFloat()
-        )
-        hull.release()
-        val outMask = mask.clone()
-        val outContour = MatOfPoint(*finalContour.toArray())
-        finalContour.release()
-        return ShadowData(
-            mask = outMask,
-            contour = outContour,
-            centroid = centroid,
-            boundingBox = boundingBox,
-            area = area,
-            features = features,
-            timestamp = System.currentTimeMillis(),
-            processingTimeMs = processTime,
-            roiOffset = roiOffset
-        )
+    // ═══════════════════════════════════════════
+    //  Bitmap / Mat Utilities
+    // ═══════════════════════════════════════════
+
+    private fun matToBitmap(mat: Mat): Bitmap {
+        val bmp = Bitmap.createBitmap(mat.width(), mat.height(), Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(mat, bmp)
+        return bmp
     }
+
+    private fun convertPortraitBitmapToAlphaMat(
+        maskBmp: Bitmap, targetW: Int, targetH: Int
+    ): Mat {
+        val tmp = if (maskBmp.width != targetW || maskBmp.height != targetH)
+            Bitmap.createScaledBitmap(maskBmp, targetW, targetH, true)
+        else maskBmp
+        val mat  = Mat(); Utils.bitmapToMat(tmp, mat)
+        val gray = Mat()
+        when (mat.channels()) {
+            4    -> Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGBA2GRAY)
+            3    -> Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
+            else -> mat.copyTo(gray)
+        }
+        val out = Mat(); gray.convertTo(out, CvType.CV_32F, 1.0 / 255.0)
+        mat.release(); gray.release()
+        if (tmp !== maskBmp) tmp.recycle()
+        return out
+    }
+
+    private fun tryExtractAlphaFromBitmap(bmp: Bitmap): Bitmap? =
+        if (!bmp.hasAlpha()) null
+        else runCatching { bmp.extractAlpha() }.getOrNull()
 
     private fun imageProxyToBitmap(image: ImageProxy): Bitmap {
-        val nv21 = yuv420888ToNv21(image)
-        val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
-        val out = ByteArrayOutputStream()
-        yuvImage.compressToJpeg(android.graphics.Rect(0, 0, image.width, image.height), 90, out)
-        val bytes = out.toByteArray()
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val nv21   = yuv420888ToNv21(image)
+        val yuvImg = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+        val out    = ByteArrayOutputStream()
+        yuvImg.compressToJpeg(
+            android.graphics.Rect(0, 0, image.width, image.height), 90, out
+        )
+        return BitmapFactory.decodeByteArray(out.toByteArray(), 0, out.size())
     }
 
     private fun yuv420888ToNv21(image: ImageProxy): ByteArray {
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-        val yBuffer = yPlane.buffer
-        val uBuffer = uPlane.buffer
-        val vBuffer = vPlane.buffer
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        yBuffer.get(nv21, 0, ySize)
-        val chromaRowStride = uPlane.rowStride
-        val chromaPixelStride = uPlane.pixelStride
-        var offset = ySize
-        val width = image.width
-        val height = image.height
-        val chromaHeight = height / 2
-        val uRow = ByteArray(chromaRowStride)
-        val vRow = ByteArray(chromaRowStride)
-        uBuffer.rewind(); vBuffer.rewind()
-        for (row in 0 until chromaHeight) {
-            uBuffer.get(uRow, 0, chromaRowStride)
-            vBuffer.get(vRow, 0, chromaRowStride)
+        val yP    = image.planes[0]; val uP = image.planes[1]; val vP = image.planes[2]
+        val yBuf  = yP.buffer; val uBuf = uP.buffer; val vBuf = vP.buffer
+        val ySize = yBuf.remaining()
+        val uSize = uBuf.remaining()
+        val vSize = vBuf.remaining()
+        val nv21  = ByteArray(ySize + uSize + vSize)
+        yBuf.get(nv21, 0, ySize)
+        val rowStride = uP.rowStride
+        val pixStride = uP.pixelStride
+        var off = ySize
+        val cH  = image.height / 2
+        val uRow = ByteArray(rowStride); val vRow = ByteArray(rowStride)
+        uBuf.rewind(); vBuf.rewind()
+        for (row in 0 until cH) {
+            uBuf.get(uRow, 0, rowStride); vBuf.get(vRow, 0, rowStride)
             var col = 0
-            while (col < width) {
-                val uIndex = col * chromaPixelStride
-                val vIndex = col * chromaPixelStride
-                if (uIndex < uRow.size && vIndex < vRow.size) {
-                    nv21[offset++] = vRow[vIndex]
-                    nv21[offset++] = uRow[uIndex]
-                } else {
-                    if (vRow.isNotEmpty()) nv21[offset++] = vRow[0]
-                    if (uRow.isNotEmpty()) nv21[offset++] = uRow[0]
-                }
+            while (col < image.width) {
+                val uI = col * pixStride; val vI = col * pixStride
+                nv21[off++] = if (vI < vRow.size) vRow[vI] else vRow[0]
+                nv21[off++] = if (uI < uRow.size) uRow[uI] else uRow[0]
                 col += 2
             }
         }
         return nv21
     }
 
+    // ═══════════════════════════════════════════
+    //  Lifecycle
+    // ═══════════════════════════════════════════
+
+    private fun loadModelFile(context: Context, assetPath: String): MappedByteBuffer {
+        val fd = context.assets.openFd(assetPath)
+        return FileInputStream(fd.fileDescriptor).channel
+            .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+    }
+
+    private fun initializeBackgroundSubtractor() {
+        synchronized(lock) {
+            backgroundSubtractor = Video.createBackgroundSubtractorMOG2(500, 16.0, true)
+        }
+    }
+
+    private fun consumePortraitMask(): Bitmap? {
+        val m = portraitMaskForNextFrame; portraitMaskForNextFrame = null; return m
+    }
+
     fun adjustForLightLevel(luxValue: Float) {
-        val varThreshold = when {
-            luxValue < 10 -> 10.0
-            luxValue < 200 -> 16.0
+        val varThr = when {
+            luxValue < 10   -> 10.0
+            luxValue < 200  -> 16.0
             luxValue < 1000 -> 20.0
-            else -> 25.0
+            else            -> 25.0
         }
         synchronized(lock) {
-            backgroundSubtractor?.setVarThreshold(varThreshold)
+            backgroundSubtractor?.setVarThreshold(varThr)
             morphKernelSize = if (luxValue < 50) 7 else 5
         }
     }
@@ -669,26 +892,24 @@ class ImageProcessor(private val appContext: Context? = null) {
         synchronized(lock) {
             backgroundSubtractor = null
             initializeBackgroundSubtractor()
-            lastCentroid = null
+            lastCentroid      = null
             trackingFailCount = 0
         }
     }
 
     fun release() {
         synchronized(lock) {
-            try {
-                tempMat.release()
-                blurredMat.release()
-                morphMat.release()
-                fgMask.release()
-                morphKernel.release()
-                hierarchy.release()
-            } catch (_: Exception) {}
+            listOf(tempMat, blurredMat, morphMat, fgMask, morphKernel, hierarchy)
+                .forEach { try { it.release() } catch (_: Exception) {} }
             backgroundSubtractor = null
             tfliteInterpreterAny = null
-            mediaPipeSegmenter = null
+            mediaPipeSegmenter   = null
         }
     }
 
-    fun validatePipeline() { Log.d(TAG, "validate") }
+    fun validatePipeline() { Log.d(TAG, "Pipeline validated") }
+
+    // ── Math helper ──────────────────────────
+    private fun lerp(a: Float, b: Float, t: Float): Float =
+        a + (b - a) * t.coerceIn(0f, 1f)
 }

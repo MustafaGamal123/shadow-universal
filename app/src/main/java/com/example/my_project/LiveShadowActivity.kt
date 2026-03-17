@@ -1,4 +1,3 @@
-// File: LiveShadowActivity.kt
 package com.example.my_project
 
 import android.Manifest
@@ -13,8 +12,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import androidx.core.net.toFile
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -30,7 +29,7 @@ class LiveShadowActivity : AppCompatActivity() {
         const val EXTRA_SHADOW_URI = "extra_shadow_uri"
     }
 
-    private lateinit var previewView: androidx.camera.view.PreviewView
+    private lateinit var previewView: PreviewView
     private lateinit var overlayView: ShadowOverlayView
     private lateinit var toggleAiButton: ImageButton
 
@@ -50,7 +49,7 @@ class LiveShadowActivity : AppCompatActivity() {
         toggleAiButton = findViewById(R.id.toggleAiButton)
 
         toggleAiButton.setOnClickListener {
-            if (overlayView.isAutonomousRunning()) {
+            if (overlayView.isAutonomousRunning) {
                 overlayView.stopAutonomousMotion()
                 toggleAiButton.setImageResource(android.R.drawable.ic_media_play)
             } else {
@@ -62,12 +61,15 @@ class LiveShadowActivity : AppCompatActivity() {
         // Load shadow bitmap from Intent extra (asynchronously)
         intent.getStringExtra(EXTRA_SHADOW_URI)?.let { uriStr ->
             val uri = Uri.parse(uriStr)
+
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
                     contentResolver.openInputStream(uri)?.use { stream ->
                         val bmp = BitmapFactory.decodeStream(stream)
+
                         withContext(Dispatchers.Main) {
                             overlayView.setShadowBitmap(bmp)
+
                             // Start autonomous motion by default
                             overlayView.startAutonomousMotion()
                             toggleAiButton.setImageResource(android.R.drawable.ic_media_pause)
@@ -75,15 +77,24 @@ class LiveShadowActivity : AppCompatActivity() {
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
+
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(this@LiveShadowActivity, "Failed to load shadow", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            this@LiveShadowActivity,
+                            "Failed to load shadow",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }
         }
 
         // Request camera permission and start preview
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
             startCamera()
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
@@ -91,20 +102,34 @@ class LiveShadowActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
+
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+
         cameraProviderFuture.addListener({
+
             val cameraProvider = cameraProviderFuture.get()
+
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
-            val selector = CameraSelector.Builder().requireLensFacing(CameraSelector.LENS_FACING_BACK).build()
+
+            val selector = CameraSelector.Builder()
+                .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+                .build()
+
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, selector, preview)
+                cameraProvider.bindToLifecycle(
+                    this,
+                    selector,
+                    preview
+                )
+
             } catch (e: Exception) {
                 e.printStackTrace()
                 Toast.makeText(this, "Failed to start camera", Toast.LENGTH_SHORT).show()
             }
+
         }, ContextCompat.getMainExecutor(this))
     }
 
